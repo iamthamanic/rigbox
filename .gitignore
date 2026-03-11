@@ -1,0 +1,60 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+.venv/
+env/
+.env
+.env.local
+.env.*.local
+
+# Build / output
+dist/
+build/
+.next/
+out/
+*.egg-info/
+.eggs/
+*.egg
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs / cache
+*.log
+.turbo/
+.cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Alembic
+apps/api/alembic/versions/*.py
+!apps/api/alembic/versions/__init__.py
+
+# Secrets / local config
+*.pem
+*.key
+secrets/
+
+# E2E
+e2e/test-results/
+e2e/playwright-report/
+e2e/blob-report/
+e2e/playwright/.cache/
+
+# Storage / uploads (local dev)
+storage/
+uploads/
