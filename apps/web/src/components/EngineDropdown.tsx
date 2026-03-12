@@ -1,10 +1,11 @@
 /**
- * Header dropdown "Engine": Blender and ComfyUI connection status + Verbinden (modal to set URL / test).
+ * Header dropdown "Engine": Blender, ComfyUI and Meshy connection status + Verbinden (modal to set URL / API key / test).
  * Pattern similar to Visudevfigma RunnersTopBar / RunnerStatusControl.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { loadEngineSettings, saveEngineSettings, type BlenderConnectionMode } from "@/lib/engine-settings";
+import { apiFetch } from "@/api";
 import { getBlenderStatus, getWorkerLastLog, startBlenderWorker, type BlenderStatus } from "@/api/engine";
 
 type EngineStatus = "checking" | "connected" | "offline" | "unconfigured";
@@ -29,10 +30,11 @@ export function EngineDropdown() {
   const [open, setOpen] = useState(false);
   const [comfyStatus, setComfyStatus] = useState<EngineStatus>("checking");
   const [blenderStatus, setBlenderStatus] = useState<BlenderStatus | null>(null);
-  const [modalEngine, setModalEngine] = useState<"blender" | "comfy" | null>(null);
+  const [modalEngine, setModalEngine] = useState<"blender" | "comfy" | "meshy" | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   const settings = loadEngineSettings();
+  const meshyConfigured = settings.meshyApiKey.trim().length > 0;
 
   const checkComfy = useCallback(async () => {
     if (!settings.comfyUrl.trim()) {
@@ -110,6 +112,14 @@ export function EngineDropdown() {
               comfyStatus === "checking" && "bg-amber-500 animate-pulse"
             )}
             title="ComfyUI"
+          />
+          <span
+            className={cn(
+              "h-1.5 w-1.5 shrink-0 rounded-full",
+              meshyConfigured && "bg-emerald-500",
+              !meshyConfigured && "bg-slate-400"
+            )}
+            title="Meshy"
           />
         </span>
         <span>Engine</span>
@@ -191,6 +201,37 @@ export function EngineDropdown() {
               Verbinden
             </button>
           </div>
+          {/* Meshy */}
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span
+                className={cn(
+                  "h-2 w-2 shrink-0 rounded-full",
+                  meshyConfigured && "bg-emerald-500",
+                  !meshyConfigured && "bg-slate-400"
+                )}
+                aria-hidden
+              />
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium text-slate-800 dark:text-slate-200">Meshy</p>
+                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                  {meshyConfigured ? "API-Key gesetzt" : "Nicht konfiguriert"}
+                </p>
+              </div>
+              {meshyConfigured && (
+                <span className="shrink-0 rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
+                  Connected
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setModalEngine("meshy")}
+              className="shrink-0 rounded border border-slate-300 px-2 py-1 text-xs hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-700"
+            >
+              Verbinden
+            </button>
+          </div>
         </div>
       )}
 
@@ -208,6 +249,9 @@ export function EngineDropdown() {
                 setComfyStatus(s.comfyUrl.trim() ? (ok ? "connected" : "offline") : "unconfigured")
               );
             }
+            if (which === "meshy") {
+              // Status is derived from settings, re-render will show updated meshyConfigured
+            }
           }}
         />
       )}
@@ -216,10 +260,10 @@ export function EngineDropdown() {
 }
 
 interface EngineConnectModalProps {
-  engine: "blender" | "comfy";
+  engine: "blender" | "comfy" | "meshy";
   onClose: () => void;
   onBlenderStarted?: () => void;
-  onSaved: (engine: "blender" | "comfy") => void;
+  onSaved: (engine: "blender" | "comfy" | "meshy") => void;
 }
 
 const BLENDER_DOWNLOAD_URL = "https://www.blender.org/download/";
@@ -237,10 +281,16 @@ function EngineConnectModal({ engine, onClose, onBlenderStarted, onSaved }: Engi
   const [startErrorLog, setStartErrorLog] = useState<string | null>(null);
   const [copiedLog, setCopiedLog] = useState(false);
   const [freeHostsOpen, setFreeHostsOpen] = useState(false);
+  const [meshyApiKey, setMeshyApiKey] = useState("");
+  const [workflowImageUrl, setWorkflowImageUrl] = useState("");
+  const [workflowRunning, setWorkflowRunning] = useState(false);
+  const [workflowResult, setWorkflowResult] = useState<{ outputs: { view_url: string }[] } | null>(null);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
 
   useEffect(() => {
     const s = loadEngineSettings();
-    setUrl(engine === "blender" ? s.blenderUrl : s.comfyUrl);
+    setUrl(engine === "blender" ? s.blenderUrl : engine === "comfy" ? s.comfyUrl : "");
+    setMeshyApiKey(engine === "meshy" ? s.meshyApiKey : "");
     setTestResult(null);
     if (engine === "blender") setBlenderMode(s.blenderConnection ?? "celery");
   }, [engine]);
@@ -310,8 +360,10 @@ function EngineConnectModal({ engine, onClose, onBlenderStarted, onSaved }: Engi
     if (engine === "blender") {
       s.blenderConnection = blenderMode;
       s.blenderUrl = blenderMode === "url" ? url.trim() : "";
-    } else {
+    } else if (engine === "comfy") {
       s.comfyUrl = url.trim();
+    } else if (engine === "meshy") {
+      s.meshyApiKey = meshyApiKey.trim();
     }
     saveEngineSettings(s);
     onSaved(engine);
@@ -331,7 +383,35 @@ function EngineConnectModal({ engine, onClose, onBlenderStarted, onSaved }: Engi
     }
   };
 
-  const label = engine === "blender" ? "Blender Worker" : "ComfyUI";
+  const handleRunWorkflow = async () => {
+    if (engine !== "comfy" || !url.trim()) return;
+    setWorkflowRunning(true);
+    setWorkflowResult(null);
+    setWorkflowError(null);
+    try {
+      const res = await apiFetch("/engine/comfy/run-workflow", {
+        method: "POST",
+        body: JSON.stringify({
+          comfy_url: url.trim(),
+          workflow_id: "2d_to_3d",
+          inputs: workflowImageUrl.trim() ? { image_url: workflowImageUrl.trim() } : undefined,
+        }),
+        signal: AbortSignal.timeout(5 * 60 * 1000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setWorkflowError(data?.detail ?? res.statusText ?? "Fehler");
+        return;
+      }
+      setWorkflowResult(data);
+    } catch (e) {
+      setWorkflowError(e instanceof Error ? e.message : "Fehler beim Ausführen");
+    } finally {
+      setWorkflowRunning(false);
+    }
+  };
+
+  const label = engine === "blender" ? "Blender Worker" : engine === "comfy" ? "ComfyUI" : "Meshy";
   const placeholder = engine === "blender" ? "http://localhost:7004" : "http://localhost:8188";
 
   return (
@@ -343,8 +423,33 @@ function EngineConnectModal({ engine, onClose, onBlenderStarted, onSaved }: Engi
     >
       <div className="flex max-h-[90vh] w-full max-w-md flex-col rounded-lg bg-white p-6 shadow-lg dark:bg-slate-800">
         <h2 id="engine-modal-title" className="shrink-0 text-lg font-semibold text-slate-800 dark:text-slate-200">
-          {engine === "blender" ? "Blender Einstellungen" : `${label} verbinden`}
+          {engine === "blender" ? "Blender Einstellungen" : engine === "meshy" ? "Meshy verbinden" : `${label} verbinden`}
         </h2>
+        {engine === "meshy" && (
+          <div className="mt-4 min-h-0 flex-1 overflow-y-auto">
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              API-Zugriff erfordert ein Meshy Pro-Abo. Key unter{" "}
+              <a
+                href="https://www.meshy.ai/settings/api"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sky-600 underline hover:text-sky-700 dark:text-sky-400 dark:hover:text-sky-300"
+              >
+                meshy.ai/settings/api
+              </a>{" "}
+              erzeugen und hier eintragen.
+            </p>
+            <label className="mt-3 block text-sm font-medium text-slate-700 dark:text-slate-300">API-Key</label>
+            <input
+              type="password"
+              value={meshyApiKey}
+              onChange={(e) => setMeshyApiKey(e.target.value)}
+              placeholder="msy_…"
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
+              autoComplete="off"
+            />
+          </div>
+        )}
         {engine === "blender" && (
           <div className="min-h-0 flex-1 overflow-y-auto">
             <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
@@ -624,6 +729,49 @@ function EngineConnectModal({ engine, onClose, onBlenderStarted, onSaved }: Engi
                     <li>URL hier oben eintragen und „Verbindung testen“ klicken. Ca. 30 h GPU/Woche kostenlos.</li>
                   </ol>
                 </div>
+              </div>
+            )}
+          </div>
+        )}
+        {engine === "comfy" && (
+          <div className="mt-4 border-t border-slate-200 pt-4 dark:border-slate-600">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-300">Workflow ausführen (2D→3D)</p>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Workflow „2d_to_3d“ wird auf deinem ComfyUI geladen; Bild-URL wird in den LoadImage-Node eingetragen.
+            </p>
+            <label className="mt-2 block text-xs font-medium text-slate-600 dark:text-slate-400">Bild-URL (für LoadImage)</label>
+            <input
+              type="url"
+              value={workflowImageUrl}
+              onChange={(e) => { setWorkflowImageUrl(e.target.value); setWorkflowError(null); setWorkflowResult(null); }}
+              placeholder="https://… oder data:…"
+              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-700 dark:text-slate-100"
+            />
+            <button
+              type="button"
+              onClick={handleRunWorkflow}
+              disabled={workflowRunning || !url.trim() || !workflowImageUrl.trim()}
+              className="mt-2 rounded border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-700"
+            >
+              {workflowRunning ? "Läuft…" : "Workflow ausführen"}
+            </button>
+            {workflowError && (
+              <p className="mt-2 text-xs text-red-600 dark:text-red-400">{workflowError}</p>
+            )}
+            {workflowResult?.outputs && workflowResult.outputs.length > 0 && (
+              <div className="mt-2 space-y-1">
+                <p className="text-xs font-medium text-slate-600 dark:text-slate-400">Ergebnis:</p>
+                {workflowResult.outputs.map((out, i) => (
+                  <a
+                    key={i}
+                    href={out.view_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block text-xs text-sky-600 underline hover:text-sky-700 dark:text-sky-400"
+                  >
+                    Bild {i + 1} anzeigen
+                  </a>
+                ))}
               </div>
             )}
           </div>

@@ -1,5 +1,6 @@
 """
 Engine status: Blender (reported by worker via Redis). Optional: start worker (local dev).
+ComfyUI: run workflow (e.g. 2D→3D) on user's ComfyUI instance.
 Fully automated: ensures Redis (via Docker if needed), venv + deps, then starts worker.
 """
 import json
@@ -9,12 +10,23 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from src.config import settings
+from src.engine.comfy_client import (
+    extract_output_images,
+    inject_image_into_workflow,
+    load_workflow,
+    submit_prompt,
+    upload_image,
+    view_url,
+    wait_for_completion,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -243,3 +255,98 @@ async def start_blender_worker():
             status_code=500,
             detail="Worker konnte nicht gestartet werden. Bitte Docker und Blender prüfen und erneut auf „Worker starten“ klicken.",
         ) from e
+
+
+# --- ComfyUI run workflow ---
+
+
+class ComfyRunWorkflowInputs(BaseModel):
+    """Inputs for a ComfyUI workflow. For 2d_to_3d, image_url is used to upload and inject into LoadImage node."""
+
+    image_url: Optional[str] = None
+
+
+class ComfyRunWorkflowBody(BaseModel):
+    """Body for POST /engine/comfy/run-workflow. comfy_url comes from frontend (user's ComfyUI URL)."""
+
+    comfy_url: str
+    workflow_id: str = "2d_to_3d"
+    inputs: Optional[ComfyRunWorkflowInputs] = None
+
+
+@router.post("/comfy/run-workflow")
+async def comfy_run_workflow(body: ComfyRunWorkflowBody):
+    """
+    Run a ComfyUI workflow (e.g. 2d_to_3d) on the user's ComfyUI instance.
+    Frontend sends comfy_url (from engine settings) and optional inputs (e.g. image_url for 2D→3D).
+    Workflow JSON is loaded from repo; image is uploaded to ComfyUI and injected into the workflow.
+    Returns prompt_id, status, and output image view URLs.
+    """
+    base_url = (body.comfy_url or "").strip()
+    if not base_url:
+        raise HTTPException(status_code=400, detail="comfy_url ist erforderlich.")
+    workflow_id = (body.workflow_id or "2d_to_3d").strip() or "2d_to_3d"
+
+    try:
+        workflow = load_workflow(workflow_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+    image_filename: Optional[str] = None
+    if body.inputs and body.inputs.image_url:
+        image_url = body.inputs.image_url.strip()
+        if not image_url:
+            raise HTTPException(status_code=400, detail="image_url darf nicht leer sein.")
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                r = await client.get(image_url)
+                r.raise_for_status()
+                image_bytes = r.content
+        except Exception as e:
+            logger.warning("Failed to download image from %s: %s", image_url, e)
+            raise HTTPException(
+                status_code=400,
+                detail="Bild konnte nicht von image_url geladen werden. Bitte URL prüfen.",
+            ) from e
+        if not image_bytes:
+            raise HTTPException(status_code=400, detail="Bild ist leer.")
+        try:
+            image_filename = await upload_image(base_url, image_bytes, filename="rigbox_input.png")
+        except Exception as e:
+            logger.warning("ComfyUI upload failed: %s", e)
+            raise HTTPException(
+                status_code=502,
+                detail="ComfyUI: Bild-Upload fehlgeschlagen. Ist ComfyUI erreichbar unter " + base_url + "?",
+            ) from e
+        workflow = inject_image_into_workflow(workflow, image_filename)
+
+    try:
+        prompt_id = await submit_prompt(base_url, workflow)
+    except Exception as e:
+        logger.warning("ComfyUI submit_prompt failed: %s", e)
+        raise HTTPException(
+            status_code=502,
+            detail="ComfyUI: Workflow konnte nicht gestartet werden. " + str(e),
+        ) from e
+
+    try:
+        history_entry = await wait_for_completion(base_url, prompt_id)
+    except TimeoutError as e:
+        raise HTTPException(status_code=504, detail=str(e)) from e
+    except Exception as e:
+        logger.warning("ComfyUI wait_for_completion failed: %s", e)
+        raise HTTPException(status_code=502, detail="ComfyUI: Abfrage des Ergebnisses fehlgeschlagen.") from e
+
+    images = extract_output_images(history_entry)
+    outputs: list[dict[str, Any]] = []
+    for img in images:
+        outputs.append({
+            **img,
+            "view_url": view_url(base_url, img["filename"], img.get("subfolder", ""), img.get("type", "output")),
+        })
+
+    return {
+        "prompt_id": prompt_id,
+        "status": "completed",
+        "outputs": outputs,
+    }
